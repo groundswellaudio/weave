@@ -104,7 +104,7 @@ struct with_popup_menu : W {
     
   using W::on;
   
-  std::function<popup_menu(event_context&)> popup_opener;
+  widget_action<popup_menu()> popup_opener;
 };
 
 } // widgets
@@ -279,6 +279,18 @@ struct with_popup_menu : V {
   Fn opener;
 };
 
+template <class V>
+struct with_id : V {
+  
+  auto build(const build_context& ctx, auto& state) {
+    auto res = V::build(ctx, state);
+    res.set_id(id);
+    return res;
+  }
+  
+  widget_id id;
+};
+
 /// Common extensions for views.
 struct view_modifiers {
 
@@ -351,6 +363,10 @@ struct view_modifiers {
   
   auto with_popup_menu(this auto&& self, auto&& opener) {
     return views::with_popup_menu{WEAVE_FWD(self), WEAVE_FWD(opener)};
+  }
+  
+  auto with_id(this auto&& self, widget_id id) {
+    return views::with_id{WEAVE_FWD(self), id};
   }
 };
 

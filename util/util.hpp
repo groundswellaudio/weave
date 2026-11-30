@@ -36,6 +36,9 @@ template <class RT, class O, class... Args>
 using member_fn_ptr = RT (O::*)(Args...);
 
 template <class T>
+using ptr = T*;
+
+template <class T>
 concept complete_type = requires { sizeof(T); };
 
 template <class T>

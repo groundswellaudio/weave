@@ -409,6 +409,18 @@ struct make_album_view {
   }
 };
 
+inline static const widget_id song_table_id = widget_id::reserve();
+
+void song_table_double_click(event_context& ec, unsigned cell_index, std::size_t cell_id) {
+  auto& state = ec.state<State>();
+  state.play_track(cell_id);
+  auto queue = ec.tree().get(song_table_id)->as<widgets::table>().cells() 
+    | std::views::drop(cell_index + 1)
+    | std::views::transform([] (auto& cell) { return cell.id(); })
+    | std::views::reverse;
+  state.queue_tracks(queue);
+}
+
 struct LibraryView {
   
   int track_counter = 0;
@@ -460,10 +472,11 @@ struct LibraryView {
       self.selection, 
       [&] (songs_t) {
         return table{state.database.tracks}
-                    .on_cell_double_click(&State::play_track)
+                    .on_cell_double_click(&song_table_double_click)
                     .popup_menu(popup_menu)
                     .on_file_drop(&on_file_drop)
-                    .on_delete<State>(&on_delete_table_elements);
+                    .on_delete<State>(&on_delete_table_elements)
+                    .with_id(song_table_id);
       },
       [&] (artists_t) {
         auto left = vstack {

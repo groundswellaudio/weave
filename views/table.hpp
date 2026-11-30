@@ -43,6 +43,11 @@ struct table : widget_base, scrollable_base {
   static constexpr float row_height = 15;
   
   struct cell {
+  
+    auto id() const {
+      return index;
+    }
+    
     std::size_t index;
     std::vector<std::string> prop;
     bool selected = false;
@@ -52,14 +57,14 @@ struct table : widget_base, scrollable_base {
   unsigned first_selected;
   selection_t selection;
   std::vector<tuple<std::string, float>> properties;
-  std::vector<cell> cells;
+  std::vector<cell> cells_vec;
   std::optional<vec2i> focused_cell;
   std::optional<text_field> edited_field;
   int dragging = -1;
   float scroll_offset = 0;
   
   widget_action<vec2i, std::string_view> on_field_edit;
-  widget_action<int> cell_double_click;
+  widget_action<unsigned, std::size_t> cell_double_click;
   widget_action<popup_menu(selection_t)> popup;
   widget_action<const selection_t&> on_delete;
   // Which property we're currently using for sorting order, if any
@@ -99,17 +104,21 @@ struct table : widget_base, scrollable_base {
   template <class T>
     requires complete_type<table_model<T>>
   void set_cells(const T& data) {
-    cells.clear();
+    cells_vec.clear();
     int k = 0;
     for (auto&& [index, e] : table_model<T>{}.cells(data)) {
-      cells.push_back({static_cast<std::size_t>(index)});
+      cells_vec.push_back({static_cast<std::size_t>(index)});
       for (auto& p : table_model<T>{}.cell_properties(e))
-        cells.back().prop.push_back(p);
+        cells_vec.back().prop.push_back(p);
     }
   }
   
+  const auto& cells() const {
+    return cells_vec;
+  }
+  
   void sort_by_property(int property_index, bool less = true) {
-    std::stable_sort( cells.begin(), cells.end(), [property_index, less] (auto& a, auto& b) {
+    std::stable_sort( cells_vec.begin(), cells_vec.end(), [property_index, less] (auto& a, auto& b) {
       return less ? a.prop[property_index] < b.prop[property_index]
                   : a.prop[property_index] > b.prop[property_index];
     });
@@ -119,7 +128,7 @@ struct table : widget_base, scrollable_base {
   
   std::optional<vec2i> find_cell_at(point pos) const {
     int selected_row = (scroll_offset + pos.y - first_row) / row_height;
-    if (selected_row >= cells.size())
+    if (selected_row >= cells_vec.size())
       return {};
     int k = 0;
     auto it  = properties.begin();
@@ -220,7 +229,7 @@ struct table : widget_base, scrollable_base {
   
   // Those are public because scrollable needs to see them 
   float scroll_size() const {
-    return cells.size() * row_height;
+    return cells().size() * row_height;
   }
   
   rectangle scroll_zone() const {
@@ -249,21 +258,21 @@ struct table : widget_base, scrollable_base {
     Ec.grab_keyboard_focus(id());
     auto [col, row] = *cell;
     if (e.is_double_click() && cell_double_click) {
-      cell_double_click(Ec, cells[row].index);
+      cell_double_click(Ec, row, cells_vec[row].index);
       return;
     }
     bool select_range = Ec.is_held(key_modifier::shift);
     if (select_range && selection.size()) {
       auto i = selection.front();
-      for (auto& c : cells)
+      for (auto& c : cells_vec)
         c.selected = false;
       selection.erase(selection.begin() + 1, selection.end());
       auto di = row <= first_selected ? 1 : -1;
       for (int idx = row; idx != first_selected; idx += di) {
-        selection.push_back(cells[idx].index);
-        cells[idx].selected = true;
+        selection.push_back(cells_vec[idx].index);
+        cells_vec[idx].selected = true;
       }
-      cells[first_selected].selected = true;
+      cells_vec[first_selected].selected = true;
     }
     else {
       if (focused_cell == cell) {
@@ -271,11 +280,11 @@ struct table : widget_base, scrollable_base {
         enter_edit_field(col, row, Ec);
       }
       else {
-        for (auto& c : cells)
+        for (auto& c : cells_vec)
           c.selected = false;
         selection.clear();
-        selection.push_back(cells[row].index);
-        cells[row].selected = true;
+        selection.push_back(cells_vec[row].index);
+        cells_vec[row].selected = true;
         first_selected = row;
       }
       focused_cell = *cell;
@@ -291,12 +300,12 @@ struct table : widget_base, scrollable_base {
     edited_field->set_size(field_size);
     edited_field->set_position( {get<1>(properties[col]), first_row + row * row_height - scroll_offset} );
     edited_field->enter_editing(Ec);
-    edited_field->set_value(cells[row].prop[col], Ec.graphics_context());
+    edited_field->set_value(cells_vec[row].prop[col], Ec.graphics_context());
     edited_field->write = [this, col, row] (event_context& Ec, auto&& str) { 
-      cells[row].prop[col] = str;
+      cells_vec[row].prop[col] = str;
       if (on_field_edit)
         on_field_edit(Ec, {col, row}, str);
-      edited_field.reset(); 
+      edited_field.reset();
     };
     edited_field->style.background_color = style.background_color;
     Ec.tree().insert(*edited_field, id());
@@ -366,14 +375,14 @@ struct table : widget_base, scrollable_base {
     p.fill_style(style.text_color);
     int cells_begin = scroll_offset / row_height;
     int cells_end = (scroll_offset + scroll_zone().size.y) / row_height + 1;
-    cells_end = std::min(cells_end, (int) cells.size());
+    cells_end = std::min(cells_end, (int) cells_vec.size());
     
     float pos = (int) -scroll_offset % (int) row_height;
     
     assert( cells_begin >= 0 );
     
     for (int i = cells_begin; i < cells_end; ++i, pos += row_height) {
-      auto& c = cells[i];
+      auto& c = cells_vec[i];
       int k = 0;
       for (auto& prop : c.prop) {
         auto left_x = get<1>(properties[k]);
@@ -441,16 +450,34 @@ struct table : view<table<T>>, view_modifiers {
   
   template <class S, class RT, class... Args>
   auto& on_cell_double_click(member_fn_ptr<RT, S, Args...> fn) {
-    cell_double_click = [fn] (event_context& ec, int cell) {
-      context_invoke<S>(fn, ec, cell);
+    cell_double_click = [fn] (event_context& ec, std::size_t cell_id) {
+      context_invoke<S>(fn, ec, cell_id);
+    };
+    return *this;
+  }
+  
+  template <class S, class RT, class... Args>
+    requires (!std::is_same_v<S, event_context&>)
+  auto& on_cell_double_click(ptr<RT(S, Args...)> fn) {
+    cell_double_click = [fn] (event_context& ec, std::size_t cell_id) {
+      context_invoke<S>(fn, ec, cell_id);
+    };
+    return *this;
+  }
+  
+  auto& on_cell_double_click(ptr<void(event_context&, unsigned, std::size_t)> fn) {
+    cell_double_click = [fn] (event_context& ec, unsigned cell_index, std::size_t cell_id) {
+      ec.request_rebuild();
+      ec.request_repaint();
+      std::invoke(fn, ec, cell_index, cell_id);
     };
     return *this;
   }
   
   template <class S>
   auto& on_cell_double_click(auto&& fn) {
-    cell_double_click = [fn] (event_context& ec, int cell) {
-      context_invoke<S>(fn, ec, cell);
+    cell_double_click = [fn] (event_context& ec, std::size_t cell_id) {
+      context_invoke<S>(fn, ec, cell_id);
     };
     return *this;
   }
@@ -469,7 +496,7 @@ struct table : view<table<T>>, view_modifiers {
   }
   
   const observed_value<T>& data;
-  widget_action<int> cell_double_click;
+  widget_action<unsigned, std::size_t> cell_double_click;
   widget_action<widgets::table::selection_t> delete_action;
   widget_action<widgets::popup_menu(widgets::table::selection_t)> popup_opener;
   unsigned version;

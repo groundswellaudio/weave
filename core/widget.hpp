@@ -66,13 +66,18 @@ struct widget_id {
     return value == o.value;
   }
   
-  unsigned raw() const { return value; }
+  std::size_t raw() const { return value; }
+  
+  static widget_id reserve() {
+    static std::size_t reserved_counter = std::size_t(2) << 32;
+    return widget_id{reserved_counter++};
+  }
   
   private : 
   
-  widget_id(unsigned x) : value{x} {}
+  widget_id(std::size_t x) : value{x} {}
   
-  unsigned value; 
+  std::size_t value; 
 };
 
 } // weave
@@ -161,6 +166,10 @@ struct widget_base {
   void traverse_children(auto&& fn) {}
     
   widget_id id() const { return uuid; }
+  
+  void set_id(widget_id id) {
+    uuid = id;
+  }
   
   widget_id uuid;
   point sz = {0, 0}, pos = {0, 0};
@@ -533,7 +542,7 @@ struct widget_tree {
   };
   
   std::unordered_map<widget_id, node> tree;
-  unsigned id_count = 0;
+  std::size_t id_count = 0;
 };
 
 point widget_base::absolute_position(const widget_tree& tree) const {
