@@ -53,10 +53,16 @@ struct table : widget_base, scrollable_base {
     bool selected = false;
   };
   
+  struct property_col {
+    std::string name;
+    float pos;
+    bool is_editable;
+  };
+  
   style_t style;
   unsigned first_selected;
   selection_t selection;
-  std::vector<tuple<std::string, float>> properties;
+  std::vector<property_col> properties;
   std::vector<cell> cells_vec;
   std::optional<vec2i> focused_cell;
   std::optional<text_field> edited_field;
@@ -74,6 +80,21 @@ struct table : widget_base, scrollable_base {
   
   using Self = table;
   
+  void set_properties(auto&& range) {
+    auto it = std::ranges::begin(range);
+    for (auto& p : properties)
+     p.name = *it++;
+    auto avg_width = size().x / std::ranges::size(range);
+    auto pos_end = properties.size() 
+      ? properties.back().pos + avg_width
+      : 0.f;
+    while (it != std::ranges::end(range))
+    {
+      properties.push_back(property_col{*it++, pos_end, true});
+      pos_end += avg_width;
+    }
+  }
+  
   public : 
   
   table(widget_id id, point size) : widget_base{id, size} {}
@@ -86,21 +107,6 @@ struct table : widget_base, scrollable_base {
     return res;
   }
   
-  void set_properties(auto&& range) {
-    auto it = std::ranges::begin(range);
-    for (auto& p : properties)
-      get<0>(p) = *it++;
-    auto avg_width = size().x / std::ranges::size(range);
-    auto pos_end = properties.size() 
-      ? get<1>(properties.back()) + avg_width
-      : 0.f;
-    while (it != std::ranges::end(range))
-    {
-      properties.push_back({*it++, pos_end});
-      pos_end += avg_width;
-    }
-  }
-  
   template <class T>
     requires complete_type<table_model<T>>
   void set_cells(const T& data) {
@@ -111,6 +117,9 @@ struct table : widget_base, scrollable_base {
       for (auto& p : table_model<T>{}.cell_properties(e))
         cells_vec.back().prop.push_back(p);
     }
+    set_properties(table_model<T>{}.properties(data));
+    for (unsigned k = 0; k < properties.size(); ++k) 
+      properties[k].is_editable = table_model<T>{}.property_is_editable(k);
   }
   
   const auto& cells() const {
@@ -135,7 +144,7 @@ struct table : widget_base, scrollable_base {
     ++it;
     for (;it != properties.end(); ++it)
     {
-      if (get<1>(*it) > pos.x)
+      if (it->pos > pos.x)
         return vec2i{k, selected_row};
       ++k;
     }
@@ -165,10 +174,10 @@ struct table : widget_base, scrollable_base {
     if (e.is_drag() && dragging != -1) {
       constexpr float margin = 50;
       int k = dragging;
-      auto& posx = get<1>(properties[k]);
+      auto& posx = properties[k].pos;
       posx = e.position.x;
-      float min = get<1>(properties[k-1]) + margin;
-      auto col_end = k == properties.size() - 1 ? size().x : get<1>(properties[k + 1]);
+      float min = properties[k - 1].pos + margin;
+      auto col_end = k == properties.size() - 1 ? size().x : properties[k + 1].pos;
       if (posx < min)
         posx = min;
       else {
@@ -179,11 +188,11 @@ struct table : widget_base, scrollable_base {
         auto p = edited_field->position();
         if (focused_cell->x == dragging) {
           edited_field->set_position({posx, p.y});
-          auto w = col_end - get<1>(properties[dragging]);
+          auto w = col_end - properties[dragging].pos;
           edited_field->set_size({w, edited_field->size().y});
         }
         else if (focused_cell->x + 1 == dragging) {
-          auto w = get<1>(properties[dragging]) - get<1>(properties[focused_cell->x]); 
+          auto w = properties[dragging].pos - properties[focused_cell->x].pos; 
           edited_field->set_size( {w, edited_field->size().y} );
         }
       }
@@ -275,7 +284,7 @@ struct table : widget_base, scrollable_base {
       cells_vec[first_selected].selected = true;
     }
     else {
-      if (focused_cell == cell) {
+      if (focused_cell == cell && properties[col].is_editable) {
         // Clicking on a single item again : edit the field
         enter_edit_field(col, row, Ec);
       }
@@ -293,18 +302,19 @@ struct table : widget_base, scrollable_base {
   
   void enter_edit_field(int col, int row, event_context& Ec) {
     auto field_width = (col == properties.size() - 1) 
-      ? size().x - get<1>(properties[col])
-      : get<1>(properties[col + 1]) - get<1>(properties[col]);
+      ? size().x - properties[col].pos
+      : properties[col + 1].pos - properties[col].pos;
     point field_size {field_width, row_height};
     edited_field.emplace(Ec.tree().new_id());
     edited_field->set_size(field_size);
-    edited_field->set_position( {get<1>(properties[col]), first_row + row * row_height - scroll_offset} );
+    edited_field->set_position( {properties[col].pos, first_row + row * row_height - scroll_offset} );
     edited_field->enter_editing(Ec);
     edited_field->set_value(cells_vec[row].prop[col], Ec.graphics_context());
     edited_field->write = [this, col, row] (event_context& Ec, auto&& str) { 
       cells_vec[row].prop[col] = str;
       if (on_field_edit)
         on_field_edit(Ec, {col, row}, str);
+      edited_field->unmount(Ec.tree());
       edited_field.reset();
     };
     edited_field->style.background_color = style.background_color;
@@ -324,7 +334,7 @@ struct table : widget_base, scrollable_base {
     
     for (unsigned k = 1; k < properties.size(); ++k) 
     {
-      auto& [_, posx] = properties[k];
+      auto& [_, posx, _] = properties[k];
       float x = p.x;
       if (x < posx - 5) {
         sort_by(k - 1);
@@ -350,7 +360,7 @@ struct table : widget_base, scrollable_base {
     
     p.text_align(text_align::x::left, text_align::y::center);
     
-    for (auto& [prop, posx] : properties) {
+    for (auto& [prop, posx, _] : properties) {
       if (posx > size().x)
         break;
       p.line( {posx, 0}, {posx, first_row}, 1 );
@@ -362,7 +372,7 @@ struct table : widget_base, scrollable_base {
       auto right_x = 
         property_sort_index == (properties.size() - 1) 
               ? size().x 
-              : get<1>(properties[property_sort_index + 1]);
+              : properties[property_sort_index + 1].pos;
       
       auto tri_sz = 4; 
       auto tri = triangle(circle({right_x - tri_sz * 2, first_row / 2}, tri_sz), 
@@ -385,14 +395,14 @@ struct table : widget_base, scrollable_base {
       auto& c = cells_vec[i];
       int k = 0;
       for (auto& prop : c.prop) {
-        auto left_x = get<1>(properties[k]);
+        auto left_x = properties[k].pos;
         
         float width = k == c.prop.size() - 1 
           ? (size().x - left_x) 
-          : get<1>(properties[k+1]) - left_x;
+          : properties[k + 1].pos - left_x;
         
         p.fill_style(style.text_color);
-        p.text_bounded({margin + get<1>(properties[k++]), pos + row_height / 2}, width - margin * 2, prop);
+        p.text_bounded({margin + properties[k++].pos, pos + row_height / 2}, width - margin * 2, prop);
         
         if (c.selected)
         {

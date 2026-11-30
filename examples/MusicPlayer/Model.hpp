@@ -168,7 +168,7 @@ struct Database {
     std::vector<int> tracks;
   };
   
-  static constexpr const char* properties_v[] = {
+  static constexpr std::string properties_v[] = {
     "Title", "Artist", "Album", "Date added"
   };
   
@@ -322,6 +322,11 @@ template <>
 struct weave::table_model<std::unordered_map<std::size_t, Database::Track>> {
   auto&& properties(ignore) { return Database::properties_v; }
   auto& cells(auto& self) { return self; }
+  bool property_is_editable(unsigned index) {
+    if (index == 3)
+      return false;
+    return true;
+  }
   auto& cell_properties(const Database::Track& t) { return t.properties; }
 };
 
