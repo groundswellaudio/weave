@@ -1,6 +1,8 @@
 #pragma once
 
 #include <vector>
+#include <cstdint>
+#include <limits>
 #include <iostream>
 #include <cassert>
 #include <type_traits>
@@ -55,29 +57,32 @@ struct widget_id {
   
   friend struct widget_tree;
   
-  widget_id(const widget_id& o) : value{o.value} {}
+  widget_id(const widget_id&) = default;
+  widget_id& operator=(const widget_id&) = default;
+  bool operator==(const widget_id&) const = default;
   
-  widget_id& operator=(widget_id o) {
-    value = o.value;
-    return *this;
-  }
+  // Slot in the widget_tree, reused once the widget is erased
+  std::uint32_t index() const { return index_v; }
+  // Bumped each time the slot is reused, so an old id never matches a new widget
+  std::uint32_t generation() const { return generation_v; }
   
-  bool operator==(const widget_id& o) const {
-    return value == o.value;
-  }
+  bool is_reserved() const { return generation_v == reserved_generation; }
   
-  std::size_t raw() const { return value; }
-  
+  // Ids that are never produced by widget_tree::new_id and never reused
   static widget_id reserve() {
-    static std::size_t reserved_counter = std::size_t(2) << 32;
-    return widget_id{reserved_counter++};
+    static std::uint32_t reserved_counter = 0;
+    return widget_id{reserved_counter++, reserved_generation};
   }
   
   private : 
   
-  widget_id(std::size_t x) : value{x} {}
+  static constexpr std::uint32_t reserved_generation = std::numeric_limits<std::uint32_t>::max();
   
-  std::size_t value; 
+  widget_id(std::uint32_t index, std::uint32_t generation) 
+  : index_v{index}, generation_v{generation} {}
+  
+  std::uint32_t index_v;
+  std::uint32_t generation_v;
 };
 
 } // weave
@@ -85,7 +90,8 @@ struct widget_id {
 template <>
 struct std::hash<weave::widget_id> {
   std::size_t operator()(weave::widget_id id) const {
-    return std::hash<unsigned>{}(id.raw());
+    static_assert( sizeof(std::size_t) >= 8, "the two 32-bit members must fit in a std::size_t" );
+    return (std::size_t(id.index()) << 32) | id.generation();
   }
 };
 
@@ -379,10 +385,21 @@ struct widget_box : widget_ref {
 
 struct widget_tree {
   
+  // A slot is taken as soon as new_id returns it, whether or not the widget is
+  // in the tree yet, and it is recycled when the widget is erased. Erasing also
+  // bumps the slot's generation, so an id held after its widget died (mouse focus,
+  // keyboard focus, animations...) never matches the widget that reuses the slot.
   widget_id new_id() {
-    while(tree.contains(widget_id{id_count}))
-      ++id_count;
-    return widget_id{id_count++};
+    std::uint32_t slot;
+    if (!free_slots.empty()) {
+      slot = free_slots.back();
+      free_slots.pop_back();
+    }
+    else {
+      slot = (std::uint32_t) generations.size();
+      generations.push_back(0);
+    }
+    return widget_id{slot, generations[slot]};
   }
   
   optional<widget_ref> get(widget_id id) const {
@@ -409,6 +426,7 @@ struct widget_tree {
     auto it = tree.find(id);
     assert( it != tree.end() && "widget already erased from tree" );
     tree.erase(it);
+    release_id(id);
   }
   
   void erase(const widget_base& w) {
@@ -525,9 +543,9 @@ struct widget_tree {
     if (!tree.empty()) {
       for (auto& [id, n] : tree)
       {
-        std::fprintf(stderr, "leaked widget id=%llu parent=%llu\n",
-                   (unsigned long long)id.value,
-                   (unsigned long long)n.parent.value);
+        std::fprintf(stderr, "leaked widget id=%u parent=%u\n",
+                   id.index(),
+                   n.parent.index());
                    n.ref.debug_dump(0);
       }
       assert(false && "widget tree not empty");
@@ -541,8 +559,21 @@ struct widget_tree {
     widget_ref ref;
   };
   
+  void release_id(widget_id id) {
+    if (id.is_reserved())
+      return;
+    auto slot = id.index();
+    assert( slot < generations.size() && id.generation() == generations[slot] && "id released twice" );
+    auto& gen = generations[slot];
+    ++gen;
+    if (gen == widget_id::reserved_generation)   // wrap around, keep that value for reserved ids
+      gen = 0;
+    free_slots.push_back(slot);
+  }
+  
   std::unordered_map<widget_id, node> tree;
-  std::size_t id_count = 0;
+  std::vector<std::uint32_t> generations;   // current generation of each slot
+  std::vector<std::uint32_t> free_slots;    // slots whose widget was erased
 };
 
 point widget_base::absolute_position(const widget_tree& tree) const {
