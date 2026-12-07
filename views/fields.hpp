@@ -24,6 +24,7 @@ struct text_field : widget_base {
     rgba_u8 edit_background_color = rgb_f(colors::cyan) * 0.3;
     rgba_u8 selection_color = rgba_u8(colors::cyan).with_alpha(0.3 * 255);
     rgba_u8 text_color = colors::white;
+    rgba_u8 background_text_color = colors::gray;
   };
   
   style_t style;
@@ -258,6 +259,7 @@ struct text_field : widget_base {
     
     auto pos = point{margin, size().y / 2};
     if (value().size() == 0) {
+      p.fill_style(style.background_text_color);
       p.text(pos, background_text());
     }
     else {

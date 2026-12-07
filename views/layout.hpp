@@ -68,24 +68,32 @@ struct stack
 namespace impl {
   
   // Called after the sizing has been done
+  // If slot_sizes is not empty, the i-th element gets a slot of slot_sizes[i] along the axis
+  // (used by grid to keep the columns aligned), and slot_align positions it inside its slot.
+  // Otherwise each element takes exactly its own size along the axis.
   void place_stack_layout_elements(std::span<widget_box> children, 
                                    std::vector<point>& sizes, stack_data data, int axis,
-                                   point this_size)
+                                   point this_size, 
+                                   std::span<const float> slot_sizes = {},
+                                   float slot_align = 0)
   {
     float axis_pos = data.margin[axis];
     auto it = sizes.begin();
+    std::size_t i = 0;
     
     for (auto& c : children)
     {
       c.set_size(*it++);
+      float slot = slot_sizes.empty() ? c.size()[axis] : slot_sizes[i];
       point pos;
-      pos[axis] = axis_pos;
+      pos[axis] = axis_pos + slot_align * (slot - c.size()[axis]);
       pos[!axis] = data.margin[!axis] + data.align_ratio * 
                                 (this_size[!axis] - c.size()[!axis] - 2 * data.margin[!axis]);
       c.set_position(pos);
       
-      axis_pos += c.size()[axis];
+      axis_pos += slot;
       axis_pos += data.interspace;
+      ++i;
     }
     
     axis_pos -= data.interspace;
@@ -386,6 +394,94 @@ namespace impl {
     return res;
   }
   
+  // A column or a row of a grid
+  struct grid_track {
+    float min = 0;
+    float nominal = 0;
+    float max = 0;
+    float flex = 0;
+  };
+  
+  // Size of each track so that together they fill `available` when their constraints allow it
+  inline std::vector<float> distribute_grid_tracks(const std::vector<grid_track>& tracks, 
+                                                   float available)
+  {
+    std::vector<float> sizes;
+    for (auto& t : tracks)
+      sizes.push_back(std::max(t.nominal, t.min));
+    
+    auto total = [&] { 
+      float res = 0;
+      for (auto s : sizes)
+        res += s;
+      return res;
+    };
+    
+    float delta = available - total();
+    
+    if (delta > 0) 
+    {
+      // Grow the flexible tracks, proportionally to their flex factor, up to their max.
+      // A track reaching its max gives its share back to the others on the next pass.
+      for (std::size_t pass = 0; pass < tracks.size() && delta > 1e-3f; ++pass) 
+      {
+        float sum_flex = 0;
+        for (auto i : iota(tracks.size()))
+          if (tracks[i].flex > 0 && sizes[i] < tracks[i].max)
+            sum_flex += tracks[i].flex;
+        
+        if (sum_flex == 0)
+          break;
+        
+        for (auto i : iota(tracks.size()))
+          if (tracks[i].flex > 0 && sizes[i] < tracks[i].max)
+            sizes[i] = std::min(tracks[i].max, sizes[i] + delta * tracks[i].flex / sum_flex);
+        
+        delta = available - total();
+      }
+    }
+    else if (delta < 0) 
+    {
+      // Shrink every track towards its min, proportionally to the room it has left
+      float room = 0;
+      for (auto i : iota(tracks.size()))
+        room += std::max(0.f, sizes[i] - tracks[i].min);
+      
+      if (room > 0) {
+        float to_remove = std::min(-delta, room);
+        for (auto i : iota(tracks.size())) {
+          float r = std::max(0.f, sizes[i] - tracks[i].min);
+          sizes[i] -= to_remove * r / room;
+        }
+      }
+    }
+    
+    return sizes;
+  }
+  
+  // Size of an element placed in a cell of the grid
+  inline point grid_cell_size(const widget_size_info& szi, point cell) 
+  {
+    point res;
+    for (int axis : {0, 1}) {
+      float v = szi.flex_factor[axis] > 0 ? cell[axis] 
+                                          : std::min(szi.nominal[axis], cell[axis]);
+      res[axis] = std::max(szi.min[axis], std::min(szi.max[axis], v));
+    }
+    
+    // Keep the aspect ratio, as large as possible inside the cell
+    if (szi.aspect_ratio) {
+      res.x = cell.x;
+      res.y = res.x / *szi.aspect_ratio;
+      if (res.y > cell.y) {
+        res.y = cell.y;
+        res.x = res.y * *szi.aspect_ratio;
+      }
+    }
+    
+    return res;
+  }
+  
 } // impl
 
 namespace widgets {
@@ -609,6 +705,128 @@ struct flow : widget_base, scrollable_base {
   float total_height = 0;
 };
 
+// Elements are placed row by row, num_columns per row. Every element of a column 
+// has the same slot width, every element of a row the same slot height.
+struct grid : widget_base {
+  
+  grid(widget_id id) : widget_base{id} {}
+  
+  std::size_t columns() const {
+    return std::min<std::size_t>(std::max(1, num_columns), children_vec.size());
+  }
+  
+  std::size_t rows() const {
+    auto cols = columns();
+    return cols ? (children_vec.size() + cols - 1) / cols : 0;
+  }
+  
+  // Constraints of the columns (axis 0) or of the rows (axis 1)
+  std::vector<impl::grid_track> tracks(int axis, const std::vector<widget_size_info>& infos) const {
+    auto cols = columns();
+    std::vector<impl::grid_track> res(axis == 0 ? cols : rows());
+    for (auto i : iota(infos.size())) {
+      auto& t = res[axis == 0 ? i % cols : i / cols];
+      auto& szi = infos[i];
+      t.min     = std::max(t.min, szi.min[axis]);
+      t.nominal = std::max(t.nominal, szi.nominal[axis]);
+      t.max     = std::max(t.max, szi.max[axis]);
+      t.flex    = std::max(t.flex, szi.flex_factor[axis]);
+    }
+    return res;
+  }
+  
+  std::vector<widget_size_info> children_size_infos() const {
+    std::vector<widget_size_info> res;
+    res.reserve(children_vec.size());
+    for (auto& c : children_vec)
+      res.push_back(c.size_info());
+    return res;
+  }
+  
+  // Space taken by the margins and the interspaces along an axis
+  float gaps(int axis, std::size_t num_tracks) const {
+    return 2 * margin[axis] + interspace[axis] * (num_tracks > 0 ? num_tracks - 1 : 0);
+  }
+  
+  widget_size_info size_info() const {
+    widget_size_info res;
+    res.flex_factor = point{0, 0};
+    if (children_vec.empty())
+      return res;
+    
+    auto infos = children_size_infos();
+    for (int axis : {0, 1}) {
+      auto ts = tracks(axis, infos);
+      float g = gaps(axis, ts.size());
+      res.min[axis] = res.nominal[axis] = res.max[axis] = g;
+      for (auto& t : ts) {
+        res.min[axis] += t.min;
+        res.nominal[axis] += std::max(t.nominal, t.min);
+        res.max[axis] += t.max;
+        res.flex_factor[axis] = std::max(res.flex_factor[axis], t.flex);
+      }
+    }
+    return res;
+  }
+  
+  void layout(point sz) {
+    if (children_vec.empty())
+      return;
+    
+    auto infos = children_size_infos();
+    auto cols = columns();
+    auto col_tracks = tracks(0, infos);
+    auto row_tracks = tracks(1, infos);
+    auto col_w = impl::distribute_grid_tracks(col_tracks, sz.x - gaps(0, col_tracks.size()));
+    auto row_h = impl::distribute_grid_tracks(row_tracks, sz.y - gaps(1, row_tracks.size()));
+    
+    // each row is laid out like an hstack whose slots are the column widths
+    stack_data row_data;
+    row_data.interspace = interspace.x;
+    row_data.margin = point{margin.x, 0};
+    row_data.align_ratio = align.y;
+    
+    float y = margin.y;
+    for (auto r : iota(row_h.size())) {
+      auto begin = r * cols;
+      auto end = std::min(begin + cols, children_vec.size());
+      
+      std::vector<point> sizes;
+      for (auto i = begin; i < end; ++i)
+        sizes.push_back(impl::grid_cell_size(infos[i], point{col_w[i - begin], row_h[r]}));
+      
+      auto row = std::span{children_vec.begin() + begin, children_vec.begin() + end};
+      impl::place_stack_layout_elements(row, sizes, row_data, 0, point{sz.x, row_h[r]}, 
+                                        std::span<const float>{col_w}.first(end - begin), 
+                                        align.x);
+      for (auto& c : row)
+        c.set_position(c.position() + point{0, y});
+      
+      y += row_h[r] + interspace.y;
+    }
+  }
+  
+  auto traverse_children(auto&& fn) {
+    return std::all_of(children_vec.begin(), children_vec.end(), fn);
+  }
+  
+  void reset_scrollbar() {}   // called by impl::rebuild_stack
+  
+  void paint(painter& p) {
+    p.fill_style(background_color);
+    p.fill(rectangle(size()));
+  }
+  
+  void on(mouse_event, event_context&) {}
+  
+  std::vector<widget_box> children_vec;
+  int num_columns = 1;
+  point interspace = {5, 5};
+  point margin = {0, 0};
+  point align = {0, 0};   // position of an element smaller than its cell: 0 = left/top, 1 = right/bottom
+  rgba_u8 background_color = {0, 0, 0, 0};
+};
+
 } // widgets
 
 namespace views 
@@ -750,6 +968,92 @@ struct flow : view<flow<Ts...>> {
 
 template <class... Ts>
 flow(float, Ts... ts) -> flow<Ts...>;  
+
+// grid{3, a, b, c, d, e} : elements placed row by row, 3 per row
+template <class... Ts>
+struct grid : view<grid<Ts...>>, view_modifiers {
+  
+  using widget_t = widgets::grid;
+  
+  template <class... Vs>
+    requires (std::constructible_from<Ts, Vs&&> && ...)
+  grid(int num_columns, Vs&&... ts) 
+  : num_columns{num_columns}, children{WEAVE_FWD(ts)...} {}
+  
+  void apply_properties(widgets::grid& g) const {
+    g.num_columns = num_columns;
+    g.interspace = interspace_v;
+    g.margin = margin_v;
+    g.align = align_v;
+    g.background_color = background_color_v;
+  }
+  
+  auto build(const build_context& ctx, auto& state) {
+    auto res = impl::build_stack<widgets::grid>(*this, ctx, state);
+    apply_properties(res);
+    return res;
+  }
+  
+  rebuild_result rebuild(grid<Ts...>& Old, widget_ref w, const build_context& ctx, auto& state) {
+    auto& g = w.as<widgets::grid>();
+    apply_properties(g);
+    auto res = impl::rebuild_stack<widgets::grid>(*this, Old, w, ctx, state);
+    if (num_columns != Old.num_columns || interspace_v != Old.interspace_v 
+        || margin_v != Old.margin_v || align_v != Old.align_v) {
+      // set_size only calls layout when the size changes, so lay out the new arrangement here
+      g.layout(g.size());
+      return rebuild_result::size_change;
+    }
+    return res;
+  }
+  
+  void destroy(widget_ref r, application_context& ctx) {
+    auto& wb = r.as<widgets::grid>();
+    ctx.widget_tree().erase(wb.id());
+    auto lift_destroy = [it = wb.children_vec.begin()] mutable {
+      return (it++)->borrow();
+    };
+    tuple_for_each( [&] (auto& elem) {
+      elem.seq_destroy(lift_destroy, ctx);
+    }, children );
+  }
+  
+  auto&& interspace(this auto&& self, point val) {
+    self.interspace_v = val;
+    return WEAVE_FWD(self);
+  }
+  
+  auto&& margin(this auto&& self, point val) {
+    self.margin_v = val;
+    return WEAVE_FWD(self);
+  }
+  
+  // Position of the elements smaller than their cell, from {0, 0} (top left) to {1, 1} (bottom right)
+  auto&& align(this auto&& self, point ratio) {
+    self.align_v = ratio;
+    return WEAVE_FWD(self);
+  }
+  
+  auto&& align_center(this auto&& self) {
+    self.align_v = point{0.5, 0.5};
+    return WEAVE_FWD(self);
+  }
+  
+  auto&& background_color(this auto&& self, rgba_u8 col) {
+    self.background_color_v = col;
+    return WEAVE_FWD(self);
+  }
+  
+  int num_columns;
+  tuple<Ts...> children;
+  point interspace_v = {5, 5};
+  point margin_v = {0, 0};
+  point align_v = {0, 0};
+  rgba_u8 background_color_v = {0, 0, 0, 0};
+};
+
+template <class... Ts>
+grid(int, Ts... ts) -> grid<Ts...>;
 
 } // views
 

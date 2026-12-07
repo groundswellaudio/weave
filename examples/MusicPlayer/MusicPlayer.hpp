@@ -234,7 +234,7 @@ auto track_info_menu(State& state, const R& selected) {
   
     return Field;
   };
-  
+  // it would be nice not to have to duplicate selected here 
   auto TitleField = MakeField( 
     [selected] (auto& state, std::string_view str) { state.set_tracks_title(selected, str); }, 
     [] (auto& t) -> auto&& { return t.title(); } 
@@ -250,15 +250,15 @@ auto track_info_menu(State& state, const R& selected) {
     [] (auto& t) -> auto&& { return t.album(); } 
   );
   
-  return vstack {
-    with_label{"Title", TitleField},
-    with_label{"Artist", ArtistField},
-    with_label{"Album", AlbumField}, 
+  return grid { 2, 
+    text{"Title"}, TitleField,
+    text{"Artist"}, ArtistField,
+    text{"Album"}, AlbumField, 
     button{"Close", &event_context::pop_overlay}
   }.background_color(rgb_f(colors::gray) * 0.3)
   .align_center()
   .margin({40, 40})
-  .interspace(10);
+  .interspace(point{10, 10});
 }
 
 template <class R>
@@ -444,7 +444,7 @@ struct LibraryView {
       panel_item("Artists", artists_t{}),
       panel_item("Albums", albums_t{}),
       text{"Playlists"}, 
-      for_each(state.playlists(), [this, p = 0, panel_item] (auto& playlist) mutable {
+      for_each(state.playlists(), [p = 0, panel_item] (auto& playlist) mutable {
         return panel_item(playlist.name, playlist_id{p++});
       }),
       button{ "Create playlist", &State::add_playlist }
@@ -452,8 +452,8 @@ struct LibraryView {
       text{"Tags"},
       for_each(state.tags(), [] (auto& p) {
         return selectable{ text{p.name()}, group };
-      }); */ 
-    }.fill_cross_axis();
+      }); */
+    }.fill_cross_axis(); 
   }
   
   /* 
