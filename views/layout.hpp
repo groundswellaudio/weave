@@ -102,18 +102,29 @@ namespace impl {
     //assert( axis_pos == this_size[axis] && "incoherent final size in stack layout" );
   }
   
+  // Works on `sizes`, the sizes being computed: the children still have their sizes
+  // from the previous layout, which can be completely different (e.g. after a resize)
   void resolve_max_constraints(std::span<widget_box> children, 
                                std::vector<point>& sizes,
-                              const std::vector<widget_size_info> sz_infos, int axis, 
-                              point this_size,
-                              stack_data data)
+                               const std::vector<widget_size_info>& sz_infos, int axis, 
+                               point this_size,
+                               stack_data data)
   {
     float occupied_axis = 2 * data.margin[axis];
-    for (auto& c : children)
-      occupied_axis += c.size()[axis];
-    occupied_axis += data.interspace * (children.size() - 1);
+    for (auto& sz : sizes)
+      occupied_axis += sz[axis];
+    if (!sizes.empty())
+      occupied_axis += data.interspace * (sizes.size() - 1);
     
     float remaining_space = this_size[axis] - occupied_axis;
+    
+    // aspect_ratio is width / height
+    auto cross_from_axis = [axis] (float sz_axis, float ratio) {
+      return axis == 0 ? sz_axis / ratio : sz_axis * ratio;
+    };
+    auto axis_from_cross = [axis] (float sz_cross, float ratio) {
+      return axis == 0 ? sz_cross * ratio : sz_cross / ratio;
+    };
     
     for (int k = 0; k < 3; ++k)
     {
@@ -121,33 +132,33 @@ namespace impl {
       
       for (auto i : iota(children.size())) 
       {
-        auto sz = children[i].size();
+        auto& szi = sz_infos[i];
+        auto sz = sizes[i];
         auto sz_axis = sz[axis];
-        auto sz_max_axis = sz_infos[i].max[axis];
+        auto sz_max_axis = szi.max[axis];
         if (sz_axis >= sz_max_axis) {
           remaining_space += (sz_axis - sz_max_axis);
-          auto sz = children[i].size();
-          sz[axis] = sz_max_axis; 
-          children[i].set_size(sz);
+          sizes[i][axis] = sz_max_axis;
         }
         // If we arrive at a conflict with the aspect ratio, modify first the cross axis size to fit, then the axis size if needed
-        else if (sz_infos[i].aspect_ratio && *sz_infos[i].aspect_ratio * sz.x != sz.y) {
+        else if (szi.aspect_ratio 
+                 && std::abs(cross_from_axis(sz[axis], *szi.aspect_ratio) - sz[1 - axis]) > 1e-3f) 
+        {
           auto old_sz_axis = sz_axis; 
-            sz[1 - axis] = axis ? sz[axis] / *sz_infos[i].aspect_ratio : sz[axis] * *sz_infos[i].aspect_ratio;
-          if (sz[1 - axis] > sz_infos[i].max[1 - axis]
-              || sz[1 - axis] > this_size[1 - axis] - 2 * data.margin[1 - axis])
-          {
-            sz[1 - axis] = std::min(sz_infos[i].max[1 - axis], this_size[1 - axis] - 2 * data.margin[1 - axis]);
-            sz[axis] = axis ? sz.x * *sz_infos[i].aspect_ratio : sz.y / *sz_infos[i].aspect_ratio;
+          auto cross_limit = std::min(szi.max[1 - axis], this_size[1 - axis] - 2 * data.margin[1 - axis]);
+          sz[1 - axis] = cross_from_axis(sz[axis], *szi.aspect_ratio);
+          if (sz[1 - axis] > cross_limit) {
+            sz[1 - axis] = cross_limit;
+            sz[axis] = axis_from_cross(sz[1 - axis], *szi.aspect_ratio);
           }
-          else if (sz[1 - axis] < sz_infos[i].min[1 - axis]) {
-            sz[1 - axis] = sz_infos[i].min[1 - axis];
-            sz[axis] = axis ? sz.x * *sz_infos[i].aspect_ratio : sz.y / *sz_infos[i].aspect_ratio;
+          else if (sz[1 - axis] < szi.min[1 - axis]) {
+            sz[1 - axis] = szi.min[1 - axis];
+            sz[axis] = axis_from_cross(sz[1 - axis], *szi.aspect_ratio);
           }
-          children[i].set_size(sz);
+          sizes[i] = sz;
           remaining_space += old_sz_axis - sz[axis]; 
         }
-        else if (!sz_infos[i].aspect_ratio)
+        else if (!szi.aspect_ratio)
           unconstrained_idx.push_back(i);
       }
       
@@ -157,60 +168,74 @@ namespace impl {
       float sum_unconstrained_flex = 0;
       
       for (auto i : unconstrained_idx)
-        sum_unconstrained_flex += children[i].size_info().flex_factor[axis];
+        sum_unconstrained_flex += sz_infos[i].flex_factor[axis];
       
       // None of the remaining widget are flexible, nothing to do
       if (sum_unconstrained_flex == 0)
         return;
       
       for (auto i : unconstrained_idx) {
-        auto sz = children[i].size();
-        auto szi = children[i].size_info();
-        sz[axis] += remaining_space * szi.flex_factor[axis] / sum_unconstrained_flex;
-        sz[axis] = std::min(szi.max[axis], sz[axis]);
-        children[i].set_size(sz);
+        auto& szi = sz_infos[i];
+        auto& sz_axis = sizes[i][axis];
+        sz_axis += remaining_space * szi.flex_factor[axis] / sum_unconstrained_flex;
+        sz_axis = std::max(szi.min[axis], std::min(szi.max[axis], sz_axis));
       }
       
       remaining_space = 0;
     }
   }
   
+  // Share of the space to remove that each element gives up, like CSS flex-shrink: 
+  // proportional to flex * nominal. Falls back to flex alone when every nominal is 0. 
+  // Returns all zeros if none of the elements can shrink.
+  inline std::vector<float> shrink_shares(const std::vector<widget_size_info>& sz_infos, 
+                                          std::span<const int> idx, int axis)
+  {
+    std::vector<float> res(idx.size(), 0.f);
+    float sum_weighted = 0, sum_flex = 0;
+    for (auto i : idx) {
+      sum_weighted += sz_infos[i].flex_factor[axis] * sz_infos[i].nominal[axis];
+      sum_flex += sz_infos[i].flex_factor[axis];
+    }
+    for (std::size_t k = 0; k < idx.size(); ++k) {
+      auto& szi = sz_infos[idx[k]];
+      if (sum_weighted > 0)
+        res[k] = szi.flex_factor[axis] * szi.nominal[axis] / sum_weighted;
+      else if (sum_flex > 0)
+        res[k] = szi.flex_factor[axis] / sum_flex;
+    }
+    return res;
+  }
+  
   void resolve_min_constraints(std::span<widget_box> children, 
                                std::vector<point>& sizes,
-                              const std::vector<widget_size_info>& sz_infos, int axis, 
-                              point this_size)
+                               const std::vector<widget_size_info>& sz_infos, int axis, 
+                               point this_size)
   {
     while (true)
     {
       float space_to_remove = 0;
       
-      std::vector<int> unconstrained_idx;
+      std::vector<int> shrinkable_idx;
       
       for (auto i : iota(children.size())) 
       {
-        auto sz_axis = sizes[i][axis];
         auto sz_min_axis = sz_infos[i].min[axis];
-        if (sz_axis < sz_min_axis) {
-          space_to_remove += (sz_min_axis - sz_axis);
+        if (sizes[i][axis] < sz_min_axis) {
+          space_to_remove += (sz_min_axis - sizes[i][axis]);
           sizes[i][axis] = sz_min_axis;
         }
-        else
-          unconstrained_idx.push_back(i);
+        else if (sizes[i][axis] > sz_min_axis && sz_infos[i].flex_factor[axis] > 0)
+          shrinkable_idx.push_back(i);
       }
       
-      if (space_to_remove == 0)
+      // Nothing left to shrink: the children overflow the stack
+      if (space_to_remove == 0 || shrinkable_idx.empty())
         return;
       
-      float sum_unconstrained_inv_flex = 0;
-      
-      for (auto i : unconstrained_idx)
-        sum_unconstrained_inv_flex += 1.f / children[i].size_info().flex_factor[axis];
-        
-      for (auto i : unconstrained_idx) {
-        auto sz = sizes[i];
-        sz[axis] -= space_to_remove / (children[i].size_info().flex_factor[axis] * sum_unconstrained_inv_flex);
-        sizes[i] = sz;
-      }
+      auto shares = shrink_shares(sz_infos, shrinkable_idx, axis);
+      for (std::size_t k = 0; k < shrinkable_idx.size(); ++k)
+        sizes[shrinkable_idx[k]][axis] -= space_to_remove * shares[k];
     }
   }
   
@@ -258,12 +283,14 @@ namespace impl {
       return res;
     };
     
+    auto sum_flex = 0.f; 
+    
+    for (auto szi : sz_infos)
+      sum_flex += szi.flex_factor[axis];
+    
     if (sum_nominal < this_size[axis]) 
     {
       auto remaining_space = this_size[axis] - sum_nominal;
-      auto sum_flex = 0.f; 
-      for (auto szi : sz_infos)
-        sum_flex += szi.flex_factor[axis];
       
       if (sum_flex != 0.f)
       {
@@ -288,26 +315,25 @@ namespace impl {
     }
     else 
     {
+      // sum_nominal includes the margins and interspaces, so it can't be used to 
+      // normalize the shares: shrink_shares only weights the children themselves
       auto space_to_remove = sum_nominal - this_size[axis];
-      float sum_inv_flex = 0;
       
-      for (auto szi : sz_infos)
-        if (szi.flex_factor[axis] > 0.f)
-          sum_inv_flex += 1.f / szi.flex_factor[axis];
+      std::vector<int> all_idx;
+      for (auto i : iota(children.size()))
+        all_idx.push_back(i);
+      auto shares = shrink_shares(sz_infos, all_idx, axis);
       
-      for (auto i : iota(children.size())) 
-      {   
-        auto axis_sz =
-          sz_infos[i].flex_factor[axis] == 0.f ? sz_infos[i].nominal[axis]
-                                               : 
-          sz_infos[i].nominal[axis] 
-            - space_to_remove * 1.f / (sz_infos[i].flex_factor[axis] * sum_inv_flex);
-        axis_sz = std::max(sz_infos[i].min[axis], axis_sz);
-        sizes[i] = size_from_axis(i, axis_sz);
-        //children[i].set_size(sz);
-      }
+      // Only the axis size first: it can go below the min (even negative) here, 
+      // resolve_min_constraints clamps it and gives the difference back to the others
+      for (auto i : iota(children.size()))
+        sizes[i][axis] = sz_infos[i].nominal[axis] - space_to_remove * shares[i];
       
       resolve_min_constraints(children, sizes, sz_infos, axis, this_size);
+      
+      // Then the cross axis, from the final axis size
+      for (auto i : iota(children.size()))
+        sizes[i] = size_from_axis(i, sizes[i][axis]);
     }
     
     for (auto [c, sz] : std::ranges::views::zip(children, sizes))
@@ -646,7 +672,8 @@ struct flow : widget_base, scrollable_base {
       auto next = p;
       next += interspace.x;
       next += i.nominal.x;
-      row_height = std::max(i.nominal.y, row_height);
+      // a row must be at least as high as the min height of its elements
+      row_height = std::max({i.nominal.y, i.min.y, row_height});
       
       auto do_row_layout = [&] () {
         stack_data stack_prop;
@@ -661,7 +688,9 @@ struct flow : widget_base, scrollable_base {
       if (i.aspect_ratio) 
         row_height = std::max(i.nominal.x / *i.aspect_ratio, row_height);
       
-      if (next + margin.x > sz.x) {
+      // an element wider than the flow still gets a row of its own, 
+      // otherwise this loop would never advance
+      if (next + margin.x > sz.x && row_end != row_begin) {
         do_row_layout();
         p = margin.x;
         row_begin = row_end;
