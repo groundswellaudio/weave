@@ -613,7 +613,8 @@ struct stack : widget_base, scrollable_base
     impl::stack_layout(children_vec, data, Axis, sz);
     if (children_vec.size()) {
       auto& w = children_vec.back();
-      total_height = w.position()[Axis] + w.size()[Axis];
+      // include the margin after the last element, so that it can be scrolled into view
+      total_height = w.position()[Axis] + w.size()[Axis] + data.margin[Axis];
     }
     if (min_scroll_axis)
     {
@@ -622,6 +623,8 @@ struct stack : widget_base, scrollable_base
         p[Axis] -= scroll_offset;
         c.set_position(p);
       }
+      // sz is the size this stack is getting: size() is still the old one here
+      clamp_scroll(sz.y);
     }
   }
 };
@@ -657,8 +660,11 @@ struct flow : widget_base, scrollable_base {
   
   void layout(point sz) 
   {
-    if (!children_vec.size())
+    if (!children_vec.size()) {
+      total_height = 0;
+      clamp_scroll(sz.y);
       return;
+    }
     
     auto row_begin = children_vec.begin();
     auto row_end = children_vec.begin();
@@ -703,6 +709,8 @@ struct flow : widget_base, scrollable_base {
         if (row_end == children_vec.end()) {
           do_row_layout();
           total_height = y + row_height + margin.y;
+          // sz is the size this flow is getting: size() is still the old one here
+          clamp_scroll(sz.y);
           return;
         }
       }

@@ -25,6 +25,8 @@ namespace weave::widgets {
 
 struct table : widget_base, scrollable_base {
   
+  friend struct scrollable_base;   // reads scroll_offset
+  
   template <class T>  
     requires complete_type<table_model<T>>
   friend struct views::table;
@@ -120,6 +122,8 @@ struct table : widget_base, scrollable_base {
     set_properties(table_model<T>{}.properties(data));
     for (unsigned k = 0; k < properties.size(); ++k) 
       properties[k].is_editable = table_model<T>{}.property_is_editable(k);
+    // fewer rows can mean less to scroll
+    clamp_scroll(scroll_zone().size.y);
   }
   
   const auto& cells() const {
@@ -237,6 +241,12 @@ struct table : widget_base, scrollable_base {
   }
   
   // Those are public because scrollable needs to see them 
+  
+  // keeps the scroll offset within range when the table is resized
+  void layout(point sz) {
+    clamp_scroll(sz.y - first_row);
+  }
+  
   float scroll_size() const {
     return cells().size() * row_height;
   }
